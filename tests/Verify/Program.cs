@@ -33,6 +33,8 @@ internal static class Program
             ["iso"] = Iso,
             ["decode"] = () => Decode(args.Length > 1 ? args[1] : Path.Combine(Fixtures, "my_nosub_root")),
             ["e2e"] = E2E,
+            ["variant"] = () => Variant(args.Length > 1 ? args[1] : "ntsc", args.Length > 2 ? args[2] : "169"),
+            ["split"] = Split,
             ["all"] = () => { var a = Ifo(); var b = Iso(); var c = E2E(); return a | b | c; },
         };
 
@@ -158,6 +160,129 @@ internal static class Program
         }
         Console.WriteLine(ok ? "E2E: PASS" : "E2E: FAIL");
         return ok ? 0 : 1;
+    }
+
+    // ---- untested path: VOB splitting across the ~1 GiB boundary ------------------------------
+    private static int Split()
+    {
+        Console.WriteLine("== VOB split (>1 GiB title -> VTS_01_2.VOB, continuous NAV) ==");
+        var work = Path.Combine(Fixtures, "split");
+        Reset(work); Directory.CreateDirectory(work);
+
+        // ~27 min => ~1.4 GiB VOB (testsrc2 undershoots 9000k), forcing one split at 524272 sectors.
+        const int dur = 1600;
+        var mpg = Path.Combine(work, "big.mpg");
+        Console.WriteLine("  encoding ~27 min (this takes a bit)...");
+        var enc = RunFfmpeg("-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", $"testsrc2=s=720x576:r=25:d={dur}",
+            "-f", "lavfi", "-i", $"sine=frequency=440:d={dur}", "-shortest",
+            "-target", "pal-dvd", "-aspect", "4:3", "-b:v", "9000k", "-maxrate", "9000k", "-bufsize", "1835008",
+            mpg);
+        if (enc.code != 0) { Console.WriteLine("  encode FAILED\n" + Tail(enc.err, 6)); return 1; }
+        Console.WriteLine($"  input: {new FileInfo(mpg).Length / 1024 / 1024} MiB");
+
+        var vts = Path.Combine(work, "dvd_root", "VIDEO_TS");
+        Directory.CreateDirectory(vts);
+        Directory.CreateDirectory(Path.Combine(work, "dvd_root", "AUDIO_TS"));
+        using (var fin = File.OpenRead(mpg))
+            DvdAuthorRunner.Author(fin, vts, new AuthorOptions
+            {
+                Pal = true, Wide = false, AudioLang = "en",
+                ChapterSeconds = new[] { 0.0, 300.0, 600.0, 900.0 },
+            });
+
+        var vobs = Directory.GetFiles(vts, "VTS_01_*.VOB").OrderBy(x => x).ToArray();
+        Console.WriteLine($"  VOB files: {string.Join(", ", vobs.Select(v => $"{Path.GetFileName(v)}={new FileInfo(v).Length / 1024 / 1024}MiB"))}");
+        var split = vobs.Length >= 2;
+        if (!split) { Console.WriteLine("  DID NOT SPLIT — expected >=2 VOBs"); }
+
+        // Each non-final VOB must be exactly 524272 sectors (dvdvob.c boundary).
+        var boundaryOk = true;
+        for (var i = 0; i < vobs.Length - 1; i++)
+        {
+            var secs = new FileInfo(vobs[i]).Length / 2048;
+            if (secs != 524272) { boundaryOk = false; Console.WriteLine($"  {Path.GetFileName(vobs[i])}: {secs} sectors (expected 524272)"); }
+        }
+
+        // libdvdnav must navigate the whole title across the VOB split.
+        var iso = Path.Combine(work, "out.iso");
+        IsoWriter.Write(Path.Combine(work, "dvd_root"), iso, "SPLIT");
+        var dec = RunFfmpeg("-hide_banner", "-nostats", "-f", "dvdvideo", "-preindex", "1",
+            "-i", iso, "-map", "0:v", "-f", "null", "-");
+        var frames = 0;
+        foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(dec.err, @"frame=\s*(\d+)"))
+            frames = Math.Max(frames, int.Parse(m.Groups[1].Value));
+        var decOk = dec.code == 0 && frames > dur * 25 - 2000;   // ~40000 frames for 1600s @25fps
+        Console.WriteLine($"  full-title decode across split: {(decOk ? "OK" : "FAIL")} ({frames} frames, want ~{dur * 25})");
+        if (!decOk) Console.WriteLine(Tail(dec.err, 8));
+
+        var ok = split && boundaryOk && decOk;
+        Console.WriteLine(ok ? "SPLIT: PASS" : "SPLIT: FAIL");
+        return ok ? 0 : 1;
+    }
+
+    // ---- untested paths: NTSC / 16:9 + visual subtitle check ----------------------------------
+    private static int Variant(string std, string asp)
+    {
+        var pal = std.Equals("pal", StringComparison.OrdinalIgnoreCase);
+        var wide = asp.Contains("169") || asp.Contains("16");
+        var (sw, sh) = pal ? (720, 576) : (720, 480);
+        Console.WriteLine($"== variant: {(pal ? "PAL" : "NTSC")} {(wide ? "16:9" : "4:3")} ({sw}x{sh}) ==");
+
+        var work = Path.Combine(Fixtures, "variant");
+        Reset(work); Directory.CreateDirectory(work);
+
+        // Fresh encode at the target standard (a real ffmpeg -target *-dvd stream).
+        var mpg = Path.Combine(work, "v.mpg");
+        var canvas = pal ? (wide ? "1024:576" : "768:576") : (wide ? "960:540" : "720:540");
+        var enc = RunFfmpeg("-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", $"testsrc2=s={sw}x{sh}:r={(pal ? "25" : "30000/1001")}:d=40",
+            "-f", "lavfi", "-i", "sine=frequency=440:d=40", "-shortest",
+            "-target", pal ? "pal-dvd" : "ntsc-dvd", "-aspect", wide ? "16:9" : "4:3",
+            "-b:v", "3000k", mpg);
+        if (enc.code != 0) { Console.WriteLine("  encode FAILED\n" + Tail(enc.err, 6)); return 1; }
+
+        var blocks = new List<SubBlock>
+        {
+            new() { Start = 2, End = 6, Text = "DVD Flick style subs" },
+            new() { Start = 10, End = 14, Text = "Drugi red — čćžšđ\nsecond line" },
+        };
+        var images = SubtitleImager.RenderAll(blocks, sw, sh);
+        var spus = images.Select(i => new SpuItem(i.StartPts90k, SpuEncoder.Encode(i))).ToList();
+
+        var muxed = Path.Combine(work, "v_sub.mpg");
+        using (var fin = File.OpenRead(mpg)) using (var fout = File.Create(muxed))
+            SpuMuxer.Mux(fin, fout, spus, 0);
+
+        var vts = Path.Combine(work, "dvd_root", "VIDEO_TS");
+        Directory.CreateDirectory(vts);
+        Directory.CreateDirectory(Path.Combine(work, "dvd_root", "AUDIO_TS"));
+        var pgc = new uint[16]; Array.Fill(pgc, 0x00108080u);
+        pgc[0] = 0x008080; pgc[1] = 0xEB8080; pgc[2] = 0x7E8080; pgc[3] = 0x108080;
+        using (var fin = File.OpenRead(muxed))
+            DvdAuthorRunner.Author(fin, vts, new AuthorOptions
+            {
+                Pal = pal, Wide = wide, AudioLang = "en", SubLang = "en",
+                ChapterSeconds = new[] { 0.0, 20.0 }, PgcPalette = pgc,
+            });
+
+        var iso = Path.Combine(work, "out.iso");
+        IsoWriter.Write(Path.Combine(work, "dvd_root"), iso, "VARIANT");
+
+        // Decode + probe aspect/standard from the authored VOB.
+        var dec = RunFfmpeg("-hide_banner", "-nostats", "-f", "dvdvideo", "-i", iso,
+            "-map", "0:v", "-map", "0:a", "-f", "null", "-");
+        var vidOk = dec.err.Contains("frame=") && dec.code == 0;
+        var subOk = ProbeHasSubtitle(iso);
+
+        // Render the subtitle over the video to a PNG for visual inspection.
+        var png = Path.Combine(work, "sub_visual.png");
+        RunFfmpeg("-hide_banner", "-loglevel", "error", "-y", "-f", "dvdvideo", "-i", iso,
+            "-filter_complex", "[0:v][0:s:0]overlay", "-ss", "3", "-frames:v", "1", png);
+
+        Console.WriteLine($"  video={(vidOk ? "OK" : "FAIL")} subtitle={(subOk ? "present" : "MISSING")} visual={(File.Exists(png) ? png : "none")}");
+        if (!vidOk) Console.WriteLine(Tail(dec.err, 6));
+        return (vidOk && subOk) ? 0 : 1;
     }
 
     // ---- helpers -------------------------------------------------------------------------------
