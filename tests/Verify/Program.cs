@@ -1,0 +1,265 @@
+using System.Diagnostics;
+using System.Text;
+using DVDMaker;
+using DVDMaker.Core.DvdAuthor;
+using DVDMaker.Core.Iso;
+using DVDMaker.Core.Spu;
+using DVDMaker.Core.Text;
+
+namespace DVDMaker.Verify;
+
+/// <summary>
+/// Dev-only parity harness. Runs the in-code authoring pipeline over the golden
+/// fixtures in tests/fixtures and compares against the reference tools
+/// (tests/reference-tools) and ffmpeg's dvdvideo (libdvdnav) demuxer.
+/// </summary>
+internal static class Program
+{
+    private static readonly string RepoRoot = FindRepoRoot();
+    private static string Fixtures => Path.Combine(RepoRoot, "tests", "fixtures");
+    private static string Ffmpeg = "";
+    private static string Ffprobe = "";
+
+    private static int Main(string[] args)
+    {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        var ff = Core.Platform.FfmpegLocator.Locate();
+        Ffmpeg = ff.FFmpeg ?? "";
+        Ffprobe = ff.FFprobe ?? "";
+
+        var cmds = new Dictionary<string, Func<int>>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["ifo"] = Ifo,
+            ["iso"] = Iso,
+            ["decode"] = () => Decode(args.Length > 1 ? args[1] : Path.Combine(Fixtures, "my_nosub_root")),
+            ["e2e"] = E2E,
+            ["all"] = () => { var a = Ifo(); var b = Iso(); var c = E2E(); return a | b | c; },
+        };
+
+        if (args.Length == 0 || !cmds.TryGetValue(args[0], out var cmd))
+        {
+            Console.WriteLine("usage: verify <ifo|iso|decode [dir]|e2e|all>");
+            return 2;
+        }
+        try { return cmd(); }
+        catch (Exception ex) { Console.Error.WriteLine("FAILED: " + ex); return 1; }
+    }
+
+    // ---- IFO byte parity (no-subs case should be byte-identical to reference) -----------------
+    private static int Ifo()
+    {
+        Console.WriteLine("== IFO/VOB parity (no subs) ==");
+        var outDir = Path.Combine(Fixtures, "my_nosub_root", "VIDEO_TS");
+        Reset(Path.Combine(Fixtures, "my_nosub_root"));
+        Directory.CreateDirectory(outDir);
+        Directory.CreateDirectory(Path.Combine(Fixtures, "my_nosub_root", "AUDIO_TS"));
+
+        using (var fin = File.OpenRead(Path.Combine(Fixtures, "fx_video.mpg")))
+            DvdAuthorRunner.Author(fin, outDir, new AuthorOptions
+            {
+                Pal = true, Wide = false, AudioLang = "", SubLang = null,  // ref XML had no <audio lang>
+                ChapterSeconds = new[] { 0.0 },
+            });
+
+        var refDir = Path.Combine(Fixtures, "ref_nosub_root", "VIDEO_TS");
+        var ok = true;
+        foreach (var name in new[] { "VIDEO_TS.IFO", "VIDEO_TS.BUP", "VTS_01_0.IFO", "VTS_01_0.BUP" })
+            ok &= DiffFiles(Path.Combine(refDir, name), Path.Combine(outDir, name), name, maxReport: 12);
+
+        // VOB: size + a sampling of NAV packs (first 2048 bytes of every 480th sector).
+        ok &= CompareVob(Path.Combine(refDir, "VTS_01_1.VOB"), Path.Combine(outDir, "VTS_01_1.VOB"));
+        Console.WriteLine(ok ? "IFO/VOB: PASS (byte-identical)" : "IFO/VOB: DIFFERENCES (see above)");
+        return ok ? 0 : 1;
+    }
+
+    // ---- ISO parity vs ref.iso (masked) + mount hash check ------------------------------------
+    private static int Iso()
+    {
+        Console.WriteLine("== ISO parity vs ref.iso ==");
+        var refRoot = Path.Combine(Fixtures, "ref_root");
+        var myIso = Path.Combine(Fixtures, "my_ref.iso");
+        if (File.Exists(myIso)) File.Delete(myIso);
+
+        // Pin mastering time + volume-set id from ref.iso so this can be byte-exact.
+        var (masterTime, volSetId) = ExtractIsoPins(Path.Combine(Fixtures, "ref.iso"));
+        IsoWriter.Write(refRoot, myIso, "FIXTURE_DVD", masteringTime: masterTime, volumeSetId: volSetId);
+
+        var ok = DiffIsoMasked(Path.Combine(Fixtures, "ref.iso"), myIso);
+        Console.WriteLine(ok ? "ISO: PASS (identical modulo don't-care mask)" : "ISO: DIFFERENCES (see above)");
+        return ok ? 0 : 1;
+    }
+
+    // ---- functional gate: libdvdnav can decode our output -------------------------------------
+    private static int Decode(string dvdRootOrIso)
+    {
+        Console.WriteLine($"== dvdvideo decode: {dvdRootOrIso} ==");
+        var r = RunFfmpeg("-hide_banner", "-nostats", "-f", "dvdvideo", "-preindex", "1",
+            "-i", dvdRootOrIso, "-map", "0:v", "-map", "0:a", "-f", "null", "-");
+        var okVid = r.err.Contains("frame=") && !r.err.Contains("Error") && r.code == 0;
+        Console.WriteLine(okVid ? "  video+audio: DECODED" : "  video+audio: FAILED");
+        if (!okVid) Console.WriteLine(Tail(r.err, 8));
+        return okVid ? 0 : 1;
+    }
+
+    // ---- full end-to-end with a synthetic subtitle --------------------------------------------
+    private static int E2E()
+    {
+        Console.WriteLine("== E2E: encode->subs->author->iso->decode ==");
+        var work = Path.Combine(Fixtures, "e2e");
+        Reset(work);
+        Directory.CreateDirectory(work);
+
+        // Author fx_video with 3 synthetic subtitle lines, PAL 4:3.
+        var blocks = new List<SubBlock>
+        {
+            new() { Start = 1, End = 3, Text = "Prvi red — čćžšđ" },
+            new() { Start = 5, End = 8, Text = "Second line\nof two" },
+            new() { Start = 30, End = 33, Text = "Chapter two" },
+        };
+        var images = SubtitleImager.RenderAll(blocks, 720, 576);
+        var spus = images.Select(i => new SpuItem(i.StartPts90k, SpuEncoder.Encode(i))).ToList();
+        Console.WriteLine($"  encoded {spus.Count} SPUs, sizes {string.Join("/", spus.Select(s => s.Data.Length))}");
+
+        var muxed = Path.Combine(work, "movie_sub.mpg");
+        using (var fin = File.OpenRead(Path.Combine(Fixtures, "fx_video.mpg")))
+        using (var fout = File.Create(muxed))
+            SpuMuxer.Mux(fin, fout, spus, 0);
+
+        var vts = Path.Combine(work, "dvd_root", "VIDEO_TS");
+        Directory.CreateDirectory(vts);
+        Directory.CreateDirectory(Path.Combine(work, "dvd_root", "AUDIO_TS"));
+        var pal = new uint[16]; Array.Fill(pal, 0x00108080u);
+        pal[0] = 0x008080; pal[1] = 0xEB8080; pal[2] = 0x7E8080; pal[3] = 0x108080;
+        using (var fin = File.OpenRead(muxed))
+            DvdAuthorRunner.Author(fin, vts, new AuthorOptions
+            {
+                Pal = true, Wide = false, AudioLang = "en", SubLang = "en",
+                ChapterSeconds = new[] { 0.0, 30.0, 60.0, 90.0 }, PgcPalette = pal,
+            });
+
+        var iso = Path.Combine(work, "out.iso");
+        IsoWriter.Write(Path.Combine(work, "dvd_root"), iso, "DVDMAKER_E2E");
+        Console.WriteLine($"  ISO: {new FileInfo(iso).Length / 1024} KB");
+
+        // Decode video+audio+subtitle from both the folder and the ISO.
+        var ok = true;
+        foreach (var target in new[] { Path.Combine(work, "dvd_root"), iso })
+        {
+            var r = RunFfmpeg("-hide_banner", "-nostats", "-f", "dvdvideo",
+                "-i", target, "-map", "0:v", "-map", "0:a", "-f", "null", "-");
+            var vidOk = r.err.Contains("frame=") && r.code == 0;
+            // subtitle: probe stream presence
+            var p = RunFfmpeg("-v", "error", "-f", "dvdvideo", "-i", target,
+                "-map", "0:s:0", "-c:s", "copy", "-frames:s", "1", "-f", "data", "-");
+            var subStreamPresent = ProbeHasSubtitle(target);
+            Console.WriteLine($"  {Path.GetFileName(target),-12}: video={(vidOk ? "OK" : "FAIL")} subtitle={(subStreamPresent ? "present" : "MISSING")}");
+            if (!vidOk) Console.WriteLine(Tail(r.err, 6));
+            ok &= vidOk && subStreamPresent;
+        }
+        Console.WriteLine(ok ? "E2E: PASS" : "E2E: FAIL");
+        return ok ? 0 : 1;
+    }
+
+    // ---- helpers -------------------------------------------------------------------------------
+
+    private static bool ProbeHasSubtitle(string target)
+    {
+        var psi = new ProcessStartInfo(Ffprobe)
+        { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
+        foreach (var a in new[] { "-v", "error", "-f", "dvdvideo", "-i", target,
+            "-show_entries", "stream=codec_type", "-of", "csv=p=0" }) psi.ArgumentList.Add(a);
+        var p = Process.Start(psi)!;
+        var o = p.StandardOutput.ReadToEnd();
+        p.WaitForExit();
+        return o.Contains("subtitle");
+    }
+
+    private static bool CompareVob(string refVob, string myVob)
+    {
+        var rl = new FileInfo(refVob).Length; var ml = new FileInfo(myVob).Length;
+        Console.WriteLine($"  VOB size ref={rl} mine={ml} {(rl == ml ? "(match)" : "(DIFFER)")}");
+        if (rl != ml) return false;
+        return DiffFiles(refVob, myVob, "VTS_01_1.VOB", maxReport: 20);
+    }
+
+    private static bool DiffFiles(string a, string b, string label, int maxReport)
+    {
+        if (!File.Exists(b)) { Console.WriteLine($"  {label}: MISSING output"); return false; }
+        var ba = File.ReadAllBytes(a); var bb = File.ReadAllBytes(b);
+        if (ba.Length != bb.Length)
+            Console.WriteLine($"  {label}: length ref={ba.Length} mine={bb.Length}");
+        var n = Math.Min(ba.Length, bb.Length);
+        int diffs = 0, reported = 0;
+        for (var i = 0; i < n; i++)
+            if (ba[i] != bb[i])
+            {
+                diffs++;
+                if (reported < maxReport)
+                { Console.WriteLine($"  {label}: @0x{i:X} (sec {i / 2048} off 0x{i % 2048:X}) ref={ba[i]:X2} mine={bb[i]:X2}"); reported++; }
+            }
+        if (diffs == 0 && ba.Length == bb.Length) { Console.WriteLine($"  {label}: identical"); return true; }
+        Console.WriteLine($"  {label}: {diffs} differing bytes");
+        return false;
+    }
+
+    private static (DateTime, string?) ExtractIsoPins(string iso)
+    {
+        // PVD at sector 16; volume-set id at offset 190 (128 bytes); creation date at 813 (17 bytes "YYYYMMDDHHmmsscc"+tz).
+        using var f = File.OpenRead(iso);
+        var pvd = new byte[2048]; f.Seek(16 * 2048, SeekOrigin.Begin); f.ReadExactly(pvd);
+        var volSet = Encoding.ASCII.GetString(pvd, 190, 128).TrimEnd(' ', '\0');
+        var dt = Encoding.ASCII.GetString(pvd, 813, 16);
+        DateTime time;
+        try
+        {
+            time = new DateTime(int.Parse(dt[..4]), int.Parse(dt[4..6]), int.Parse(dt[6..8]),
+                int.Parse(dt[8..10]), int.Parse(dt[10..12]), int.Parse(dt[12..14]), DateTimeKind.Local);
+        }
+        catch { time = DateTime.Now; }
+        return (time, string.IsNullOrWhiteSpace(volSet) ? null : volSet);
+    }
+
+    private static bool DiffIsoMasked(string a, string b)
+    {
+        var ba = File.ReadAllBytes(a); var bb = File.ReadAllBytes(b);
+        Console.WriteLine($"  size ref={ba.Length} mine={bb.Length}");
+        if (ba.Length != bb.Length) Console.WriteLine("  (length differs — layout mismatch)");
+        var n = Math.Min(ba.Length, bb.Length);
+        int diffs = 0, reported = 0;
+        for (var i = 0; i < n; i++)
+        {
+            if (ba[i] == bb[i]) continue;
+            var sec = i / 2048;
+            if (sec == 21) continue;                       // mkisofs signature (unreferenced)
+            diffs++;
+            if (reported < 30)
+            { Console.WriteLine($"  @0x{i:X} sec {sec} off 0x{i % 2048:X}: ref={ba[i]:X2} mine={bb[i]:X2}"); reported++; }
+        }
+        Console.WriteLine($"  {diffs} differing bytes (excluding masked sector 21)");
+        return diffs == 0 && ba.Length == bb.Length;
+    }
+
+    private static (int code, string err) RunFfmpeg(params string[] args)
+    {
+        var psi = new ProcessStartInfo(Ffmpeg)
+        { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
+        foreach (var a in args) psi.ArgumentList.Add(a);
+        var p = Process.Start(psi)!;
+        var err = p.StandardError.ReadToEnd();
+        p.StandardOutput.ReadToEnd();
+        p.WaitForExit();
+        return (p.ExitCode, err);
+    }
+
+    private static string Tail(string s, int lines) =>
+        string.Join('\n', s.Replace("\r", "").Split('\n').Where(l => l.Length > 0).TakeLast(lines).Select(l => "    " + l));
+
+    private static void Reset(string dir) { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+
+    private static string FindRepoRoot()
+    {
+        var d = new DirectoryInfo(AppContext.BaseDirectory);
+        while (d != null && !File.Exists(Path.Combine(d.FullName, "DVDMaker.csproj"))) d = d.Parent;
+        return d?.FullName ?? throw new InvalidOperationException("repo root not found");
+    }
+}

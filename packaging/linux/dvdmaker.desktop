@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=DVDMaker
+Comment=Turn a video and subtitles into a DVD-Video ISO for old DVD players
+Exec=DVDMaker
+Icon=dvdmaker
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;

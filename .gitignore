@@ -1,0 +1,36 @@
+# ---- .NET build output ----
+bin/
+obj/
+# published binaries — regenerate with build.ps1 / CI
+dist/
+out/
+*.pdb
+*.cache
+project.lock.json
+
+# ---- IDE / editor ----
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# ---- OS cruft ----
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# ---- local toolchain (not part of the repo) ----
+.dotnet-sdk8/
+
+# ---- local test material: large / not redistributed ----
+# golden fixtures generated locally, reference tool binaries, reverse-engineering notes
+tests/fixtures/
+tests/reference-tools/
+tests/specs/
+
+# ---- reference sources kept locally, not versioned here ----
+dvdflick/
+tools/

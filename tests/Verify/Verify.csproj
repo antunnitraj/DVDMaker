@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>verify</AssemblyName>
+    <RootNamespace>DVDMaker.Verify</RootNamespace>
+    <!-- dev-only parity harness; never shipped -->
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Compile the app's core sources directly (no separate class library). -->
+    <Compile Include="..\..\Core\**\*.cs" LinkBase="Core" />
+    <Compile Include="..\..\SubtitleParser.cs" Link="Core\SubtitleParser.cs" />
+    <Compile Include="..\..\Subtitles.cs" Link="Core\Subtitles.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="System.Text.Encoding.CodePages" Version="8.0.0" />
+  </ItemGroup>
+
+</Project>

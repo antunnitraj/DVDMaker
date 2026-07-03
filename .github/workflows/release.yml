@@ -1,0 +1,91 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write   # action-gh-release needs this to create the release
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Compute version from tag
+        shell: bash
+        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+
+      - name: Publish win-x64 single file
+        run: >
+          dotnet publish DVDMaker.csproj
+          -c Release -r win-x64 -o out/win
+          -p:Version=${{ env.VERSION }}
+
+      - name: Rename artifact
+        shell: bash
+        run: mv out/win/DVDMaker.exe out/win/DVDMaker-win-x64.exe
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: windows
+          path: out/win/DVDMaker-win-x64.exe
+          if-no-files-found: error
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Compute version from tag
+        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+
+      - name: Publish linux-x64 (not single-file; the AppImage is the container)
+        run: >
+          dotnet publish DVDMaker.csproj
+          -c Release -r linux-x64 -o out/linux
+          -p:Version=${{ env.VERSION }}
+          -p:PublishSingleFile=false
+          -p:IncludeNativeLibrariesForSelfExtract=false
+
+      - name: Build AppImage
+        run: |
+          chmod +x packaging/linux/build-appimage.sh
+          PUBLISH_DIR=out/linux VERSION=${{ env.VERSION }} packaging/linux/build-appimage.sh
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: linux
+          path: DVDMaker-x86_64.AppImage
+          if-no-files-found: error
+
+  release:
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: DVDMaker ${{ github.ref_name }}
+          draft: false
+          generate_release_notes: true
+          files: |
+            dist/DVDMaker-win-x64.exe
+            dist/DVDMaker-x86_64.AppImage
