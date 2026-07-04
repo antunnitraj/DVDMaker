@@ -53,9 +53,11 @@
     <PackageReference Include="Avalonia.Desktop" Version="11.3.18" />
     <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.18" />
     <PackageReference Include="Avalonia.Fonts.Inter" Version="11.3.18" />
-    <!-- Pin SkiaSharp to the last 3.x without the DirectX 12 dependency (3.119+ regresses
-         older Windows GPU configs; Avalonia 11.3's floor is 3.116.1). -->
-    <PackageReference Include="SkiaSharp" Version="3.116.1" />
+    <!-- Avalonia 11.3 bundles the SkiaSharp 2.88 NATIVE (libSkiaSharp 88.x). Left unpinned,
+         NuGet floats the MANAGED SkiaSharp to 3.x, which then refuses the 2.88 native at
+         startup (crashes the Linux AppImage). Pin managed down to Avalonia's 2.88 line so
+         managed and native match. Verified against the resolved graph. -->
+    <PackageReference Include="SkiaSharp" Version="2.88.9" />
     <PackageReference Include="System.Text.Encoding.CodePages" Version="8.0.0" />
   </ItemGroup>
 
