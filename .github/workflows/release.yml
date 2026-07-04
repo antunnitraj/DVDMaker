@@ -3,9 +3,15 @@ name: release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, e.g. 2.0.0 (a v-tag is created for you)"
+        required: true
+        type: string
 
 permissions:
-  contents: write   # action-gh-release needs this to create the release
+  contents: write   # action-gh-release needs this to create the release + tag
 
 env:
   DOTNET_NOLOGO: true
@@ -21,9 +27,13 @@ jobs:
         with:
           dotnet-version: "8.0.x"
 
-      - name: Compute version from tag
+      - name: Compute version
         shell: bash
-        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then RAW="${{ inputs.version }}"; else RAW="${GITHUB_REF_NAME}"; fi
+          V="${RAW#v}"
+          echo "VERSION=$V" >> "$GITHUB_ENV"
+          echo "TAG=v$V" >> "$GITHUB_ENV"
 
       - name: Publish win-x64 single file
         run: >
@@ -50,8 +60,12 @@ jobs:
         with:
           dotnet-version: "8.0.x"
 
-      - name: Compute version from tag
-        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+      - name: Compute version
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then RAW="${{ inputs.version }}"; else RAW="${GITHUB_REF_NAME}"; fi
+          V="${RAW#v}"
+          echo "VERSION=$V" >> "$GITHUB_ENV"
+          echo "TAG=v$V" >> "$GITHUB_ENV"
 
       - name: Publish linux-x64 (not single-file; the AppImage is the container)
         run: >
@@ -76,6 +90,12 @@ jobs:
     needs: [build-windows, build-linux]
     runs-on: ubuntu-latest
     steps:
+      - name: Compute version
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then RAW="${{ inputs.version }}"; else RAW="${GITHUB_REF_NAME}"; fi
+          V="${RAW#v}"
+          echo "TAG=v$V" >> "$GITHUB_ENV"
+
       - uses: actions/download-artifact@v6
         with:
           path: dist
@@ -83,7 +103,8 @@ jobs:
 
       - uses: softprops/action-gh-release@v2
         with:
-          name: DVDMaker ${{ github.ref_name }}
+          tag_name: ${{ env.TAG }}          # create/use this tag (needed for manual runs)
+          name: DVDMaker ${{ env.TAG }}
           draft: false
           generate_release_notes: true
           files: |
