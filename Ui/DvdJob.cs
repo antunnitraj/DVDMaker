@@ -317,7 +317,9 @@ public sealed class DvdBuilder
             .Select(c => char.IsLetterOrDigit(c) && c < 128 ? c : '_').ToArray();
         var s = new string(chars).Trim('_');
         if (s.Length == 0) s = "DVD_VIDEO";
-        return s.Length > 32 ? s[..32] : s;
+        // Cap at 30: the UDF volume identifier is a 32-byte dstring (compression-id byte +
+        // chars + trailing length byte), so 30 chars is the real limit the ISO writer enforces.
+        return s.Length > 30 ? s[..30] : s;
     }
 
     private static string Tail(string text, int lines)

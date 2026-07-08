@@ -35,6 +35,7 @@ internal static class Program
             ["e2e"] = E2E,
             ["variant"] = () => Variant(args.Length > 1 ? args[1] : "ntsc", args.Length > 2 ? args[2] : "169"),
             ["split"] = Split,
+            ["volid"] = VolId,
             ["all"] = () => { var a = Ifo(); var b = Iso(); var c = E2E(); return a | b | c; },
         };
 
@@ -159,6 +160,33 @@ internal static class Program
             ok &= vidOk && subStreamPresent;
         }
         Console.WriteLine(ok ? "E2E: PASS" : "E2E: FAIL");
+        return ok ? 0 : 1;
+    }
+
+    // ---- volume-id boundary: writer accepts 30 chars, rejects 31 ------------------------------
+    private static int VolId()
+    {
+        Console.WriteLine("== volume-id length boundary ==");
+        var refRoot = Path.Combine(Fixtures, "ref_root");
+        var tmp = Path.Combine(Fixtures, "volid.iso");
+        var ok = true;
+
+        try
+        {
+            IsoWriter.Write(refRoot, tmp, new string('A', 30));
+            Console.WriteLine("  30 chars: accepted (OK)");
+        }
+        catch (Exception ex) { ok = false; Console.WriteLine($"  30 chars: REJECTED ({ex.Message}) — should be accepted"); }
+
+        try
+        {
+            IsoWriter.Write(refRoot, tmp, new string('A', 31));
+            Console.WriteLine("  31 chars: accepted — should have been rejected"); ok = false;
+        }
+        catch (Exception) { Console.WriteLine("  31 chars: rejected (OK — DvdJob now caps at 30)"); }
+
+        if (File.Exists(tmp)) File.Delete(tmp);
+        Console.WriteLine(ok ? "VOLID: PASS" : "VOLID: FAIL");
         return ok ? 0 : 1;
     }
 
