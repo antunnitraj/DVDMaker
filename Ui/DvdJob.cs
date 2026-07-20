@@ -282,6 +282,7 @@ public sealed class DvdBuilder
             foreach (var img in images)
             {
                 ct.ThrowIfCancellationRequested();
+                if (img.EndPts90k <= img.StartPts90k) continue;   // never crash on a stray zero-length line
                 spus.Add(new SpuItem(img.StartPts90k, SpuEncoder.Encode(img)));
             }
             return spus;

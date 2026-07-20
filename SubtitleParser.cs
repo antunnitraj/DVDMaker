@@ -45,9 +45,8 @@ public static partial class SubtitleParser
             blocks.Add(new SubBlock { Start = start, End = end, Text = string.Join("\n", textLines) });
         }
 
-        blocks.Sort((a, b) => a.Start.CompareTo(b.Start));
-        FixOverlaps(blocks);
-        return blocks;
+        blocks.Sort((a, b) => a.Start != b.Start ? a.Start.CompareTo(b.Start) : a.End.CompareTo(b.End));
+        return Normalize(blocks);
     }
 
     private static string CleanLine(string line)
@@ -67,11 +66,32 @@ public static partial class SubtitleParser
              + int.Parse(ms, CultureInfo.InvariantCulture) / 1000.0;
     }
 
-    // spumux rejects overlapping subtitles on one stream; clamp each end to the next start.
-    private static void FixOverlaps(List<SubBlock> blocks)
+    // A DVD subpicture stream shows one subtitle at a time, so overlapping SRT entries must be
+    // sequenced. Entries beginning at (almost) the same instant are merged — they're meant to be
+    // on screen together — while lesser overlaps trim the earlier end. This never produces a
+    // zero/negative-duration block, which the SPU encoder rejects. (blocks arrive sorted by
+    // Start, then End.)
+    private static List<SubBlock> Normalize(List<SubBlock> blocks)
     {
-        for (var i = 0; i < blocks.Count - 1; i++)
-            if (blocks[i].End > blocks[i + 1].Start)
-                blocks[i].End = blocks[i + 1].Start - 0.001;
+        const double mergeEps = 0.05;   // 50 ms => same display moment
+        var result = new List<SubBlock>();
+        foreach (var b in blocks)
+        {
+            if (b.End <= b.Start) continue;
+            if (result.Count > 0)
+            {
+                var prev = result[^1];
+                if (b.Start <= prev.Start + mergeEps)
+                {
+                    if (!prev.Text.Contains(b.Text, StringComparison.Ordinal))
+                        prev.Text += "\n" + b.Text;
+                    if (b.End > prev.End) prev.End = b.End;
+                    continue;
+                }
+                if (b.Start < prev.End) prev.End = b.Start;   // trim the overlap
+            }
+            result.Add(b);
+        }
+        return result;
     }
 }

@@ -36,6 +36,7 @@ internal static class Program
             ["variant"] = () => Variant(args.Length > 1 ? args[1] : "ntsc", args.Length > 2 ? args[2] : "169"),
             ["split"] = Split,
             ["volid"] = VolId,
+            ["subnorm"] = SubNorm,
             ["all"] = () => { var a = Ifo(); var b = Iso(); var c = E2E(); return a | b | c; },
         };
 
@@ -160,6 +161,40 @@ internal static class Program
             ok &= vidOk && subStreamPresent;
         }
         Console.WriteLine(ok ? "E2E: PASS" : "E2E: FAIL");
+        return ok ? 0 : 1;
+    }
+
+    // ---- subtitle normalization: duplicate-start / overlapping SRT never crashes -------------
+    private static int SubNorm()
+    {
+        Console.WriteLine("== subtitle normalization (dup-start / overlap) ==");
+        // Two entries with the SAME start time (the reported crash), a partial overlap,
+        // an out-of-order duplicate, and a normal line.
+        var srt =
+            "1\n00:00:01,000 --> 00:00:04,000\nLine A\n\n" +
+            "2\n00:23:57,118 --> 00:24:00,000\nSame start one\n\n" +
+            "3\n00:23:57,118 --> 00:23:59,000\nSame start two\n\n" +
+            "4\n00:00:03,000 --> 00:00:06,000\nOverlaps line A\n\n" +
+            "5\n00:00:10,000 --> 00:00:12,000\nNormal\n";
+
+        var blocks = SubtitleParser.ParseSrt(srt);
+        Console.WriteLine($"  parsed {blocks.Count} normalized blocks:");
+        var ok = true;
+        for (var i = 0; i < blocks.Count; i++)
+        {
+            var b = blocks[i];
+            Console.WriteLine($"    [{b.Start:0.000}->{b.End:0.000}] \"{b.Text.Replace("\n", " | ")}\"");
+            if (b.End <= b.Start) { ok = false; Console.WriteLine("      !! End <= Start"); }
+            if (i > 0 && b.Start < blocks[i - 1].End) { ok = false; Console.WriteLine("      !! overlaps previous"); }
+        }
+        // Every block must SPU-encode without throwing (this is what crashed before).
+        var images = SubtitleImager.RenderAll(blocks, 720, 576);
+        foreach (var img in images)
+        {
+            try { SpuEncoder.Encode(img); }
+            catch (Exception ex) { ok = false; Console.WriteLine($"  SPU encode threw: {ex.Message}"); }
+        }
+        Console.WriteLine(ok ? "SUBNORM: PASS" : "SUBNORM: FAIL");
         return ok ? 0 : 1;
     }
 
