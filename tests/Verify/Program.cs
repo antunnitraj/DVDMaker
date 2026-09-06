@@ -37,6 +37,7 @@ internal static class Program
             ["split"] = Split,
             ["volid"] = VolId,
             ["subnorm"] = SubNorm,
+            ["probe"] = () => Probe(args.Length > 1 ? args[1] : ""),
             ["all"] = () => { var a = Ifo(); var b = Iso(); var c = E2E(); return a | b | c; },
         };
 
@@ -47,6 +48,22 @@ internal static class Program
         }
         try { return cmd(); }
         catch (Exception ex) { Console.Error.WriteLine("FAILED: " + ex); return 1; }
+    }
+
+    // ---- stream probe (audio/subtitle enumeration used by the UI pickers) ---------------------
+    private static int Probe(string file)
+    {
+        if (file.Length == 0 || !File.Exists(file)) { Console.Error.WriteLine("usage: verify probe <mediafile>"); return 2; }
+        var info = Core.Platform.MediaProbe.ProbeAsync(Ffprobe, file, default).GetAwaiter().GetResult();
+
+        Console.WriteLine($"VIDEO: {info.Width}x{info.Height}  DAR={info.Dar:0.000}  dur={info.DurationSec:0.0}s");
+        Console.WriteLine($"AUDIO count={info.Audio.Count}");
+        foreach (var a in info.Audio)
+            Console.WriteLine($"  a:{a.TypeIndex} codec={a.Codec} lang={a.Language} title=\"{a.Title}\" ch={a.Channels} default={a.Default} | {a.Describe()}");
+        Console.WriteLine($"SUB count={info.Subtitles.Count}");
+        foreach (var s in info.Subtitles)
+            Console.WriteLine($"  s:{s.TypeIndex} codec={s.Codec} lang={s.Language} title=\"{s.Title}\" text={s.IsTextBased} default={s.Default} | {s.Describe()}");
+        return 0;
     }
 
     // ---- IFO byte parity (no-subs case should be byte-identical to reference) -----------------

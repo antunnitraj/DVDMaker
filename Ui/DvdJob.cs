@@ -17,6 +17,14 @@ public sealed class DvdOptions
     public string OutputIso = "";
     public TvStandard Standard = TvStandard.Pal;
     public AspectMode Aspect = AspectMode.Auto;
+
+    // -1 => let ffmpeg pick the default audio; otherwise the 0-based index among the input's
+    // audio streams to map (ffmpeg 0:a:N).
+    public int AudioStreamIndex = -1;
+
+    // >= 0 => extract this 0-based subtitle stream (ffmpeg 0:s:N) from the video and burn it in.
+    // Takes precedence over SubtitlePath.
+    public int EmbeddedSubIndex = -1;
 }
 
 /// <summary>
@@ -87,17 +95,22 @@ public sealed class DvdBuilder
             var kbps = Math.Clamp(ComputeBitrate(info.DurationSec), 500, MaxVideoKbps);
             L($"Video bitrate: {kbps} kbps MPEG-2  +  AC-3 {AudioKbps} kbps @ 48 kHz");
 
+            if (o.AudioStreamIndex >= 0 && o.AudioStreamIndex < info.Audio.Count)
+                L($"Audio: using track #{o.AudioStreamIndex + 1} — {info.Audio[o.AudioStreamIndex].Describe()}");
+
             // ---- stage 1: encode (ffmpeg) ---------------------------------------------------
             var movie = Path.Combine(work, "movie.mpg");
             S("Encoding video", 0);
-            await EncodeAsync(o.VideoPath, movie, pal, wide, canvasW, canvasH, storeW, storeH, kbps, info.DurationSec, work, ct);
+            await EncodeAsync(o.VideoPath, movie, pal, wide, canvasW, canvasH, storeW, storeH, kbps,
+                o.AudioStreamIndex, info.DurationSec, work, ct);
 
             // ---- stage 2: subtitles (in-process spumux) --------------------------------------
+            var subPath = await ResolveSubtitleAsync(o, work, ct);
             var hasSubs = false;
-            if (o.SubtitlePath != null)
+            if (subPath != null)
             {
                 S("Rendering subtitles", -1);
-                var spus = await BuildSpusAsync(o.SubtitlePath, storeW, storeH, work, ct);
+                var spus = await BuildSpusAsync(subPath, storeW, storeH, work, ct);
                 if (spus.Count > 0)
                 {
                     S("Adding subtitles", 0);
@@ -187,7 +200,7 @@ public sealed class DvdBuilder
     }
 
     private async Task EncodeAsync(string input, string output, bool pal, bool wide,
-        int cw, int ch, int sw, int sh, int kbps, double durationSec, string work, CancellationToken ct)
+        int cw, int ch, int sw, int sh, int kbps, int audioIndex, double durationSec, string work, CancellationToken ct)
     {
         // De-anamorph, fit into a display-shaped square-pixel canvas, squash to the DVD raster.
         var vf = "scale=iw*sar:ih,setsar=1," +
@@ -195,16 +208,25 @@ public sealed class DvdBuilder
                  $"pad={cw}:{ch}:(ow-iw)/2:(oh-ih)/2:color=black," +
                  $"scale={sw}:{sh},setsar=1";
 
-        var args = new List<string>
+        var args = new List<string> { "-y", "-i", input, "-threads", "0" };
+
+        // When a specific audio track is requested, map it explicitly (0:V:0 picks the real
+        // video, skipping any cover-art picture). Otherwise let ffmpeg auto-select its defaults.
+        if (audioIndex >= 0)
         {
-            "-y", "-i", input, "-threads", "0",
+            args.Add("-map"); args.Add("0:V:0");
+            args.Add("-map"); args.Add($"0:a:{audioIndex}");
+        }
+
+        args.AddRange(new[]
+        {
             "-target", pal ? "pal-dvd" : "ntsc-dvd",
             "-aspect", wide ? "16:9" : "4:3",
             "-vf", vf,
             "-b:v", $"{kbps}k", "-maxrate", "9000k", "-bufsize", "1835008",
             "-b:a", $"{AudioKbps}k",
             "-progress", "pipe:1", "-nostats", output,
-        };
+        });
 
         L("> ffmpeg " + Proc.Display(args));
         var r = await Proc.RunAsync(_ff.FFmpeg!, args,
@@ -249,6 +271,35 @@ public sealed class DvdBuilder
     }
 
     // ---- subtitles ----------------------------------------------------------------------------
+
+    // Turns the chosen subtitle source into a local file the renderer can read: an embedded
+    // track is extracted to SRT; an external file is used as-is. Returns null for "no subtitles".
+    private async Task<string?> ResolveSubtitleAsync(DvdOptions o, string work, CancellationToken ct)
+    {
+        if (o.EmbeddedSubIndex >= 0)
+        {
+            S("Extracting subtitles", -1);
+            var extracted = Path.Combine(work, "embedded.srt");
+            L($"Extracting embedded subtitle track #{o.EmbeddedSubIndex}…");
+            var r = await Proc.RunAsync(_ff.FFmpeg!, new[]
+            {
+                "-y", "-loglevel", "error",
+                "-i", o.VideoPath,
+                "-map", $"0:s:{o.EmbeddedSubIndex}",
+                "-c:s", "srt",
+                extracted,
+            }, ct: ct);
+
+            if (r.ExitCode == 0 && File.Exists(extracted) && new FileInfo(extracted).Length > 0)
+                return extracted;
+
+            L("WARNING: couldn't extract that subtitle track (image-based tracks like PGS/VobSub " +
+              "can't be converted to text) — building without subtitles.");
+            return null;
+        }
+
+        return o.SubtitlePath;   // external file, or null for none
+    }
 
     private async Task<List<SpuItem>> BuildSpusAsync(string subPath, int rasterW, int rasterH,
         string work, CancellationToken ct)

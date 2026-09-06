@@ -17,6 +17,14 @@ public sealed class MainWindow : Window
     private readonly TextBox _txtSub = new() { Watermark = "Subtitles — optional (.srt, .ass…)" };
     private readonly TextBox _txtOut = new() { Watermark = "Output .iso" };
 
+    // Stream pickers (populated after the video is probed)
+    private readonly ComboBox _cmbAudio = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
+    private readonly ComboBox _cmbSub = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
+    private readonly Button _btnBrowseSub = new() { Content = "Browse…", Margin = new Thickness(8, 3, 0, 3) };
+    private Grid _customSubRow = null!;
+    private bool _audioSelectable;
+    private CancellationTokenSource? _probeCts;
+
     // Options
     private readonly RadioButton _rbPal = new() { Content = "PAL (Europe)", IsChecked = true, GroupName = "tv" };
     private readonly RadioButton _rbNtsc = new() { Content = "NTSC (US/Japan)", GroupName = "tv" };
@@ -70,6 +78,7 @@ public sealed class MainWindow : Window
 
         Content = BuildLayout();
         WireEvents();
+        ResetStreamCombos();
         RefreshFfmpeg();
     }
 
@@ -90,22 +99,28 @@ public sealed class MainWindow : Window
 
     private Control BuildLayout()
     {
-        var root = new Grid
-        {
-            Margin = new Thickness(14),
-            RowDefinitions = new RowDefinitions("Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,*"),
-            ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"),
-        };
+        var root = new DockPanel { Margin = new Thickness(14), LastChildFill = true };
 
-        var row = 0;
-        Grid.SetRow(_ffBanner, row); Grid.SetColumnSpan(_ffBanner, 3);
         _ffBanner.Margin = new Thickness(0, 0, 0, 10);
+        DockPanel.SetDock(_ffBanner, Dock.Top);
         root.Children.Add(_ffBanner);
-        row++;
 
-        AddFileRow(root, row++, "Video", _txtVideo, BrowseVideo);
-        AddFileRow(root, row++, "Subtitles", _txtSub, BrowseSub);
-        AddFileRow(root, row++, "Save ISO as", _txtOut, BrowseOut);
+        // File + stream pickers, in a column-aligned grid.
+        var form = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto") };
+        var r = 0;
+        AddFileRow(form, r++, "Video", _txtVideo, BrowseVideo);
+        AddComboRow(form, r++, "Audio", _cmbAudio);
+        AddComboRow(form, r++, "Subtitles", _cmbSub);
+
+        _customSubRow = BuildCustomSubRow();
+        Grid.SetRow(_customSubRow, r); Grid.SetColumnSpan(_customSubRow, 3);
+        form.Children.Add(_customSubRow);
+        r++;
+
+        AddFileRow(form, r++, "Save ISO as", _txtOut, BrowseOut);
+        form.RowDefinitions = new RowDefinitions(string.Join(",", Enumerable.Repeat("Auto", r)));
+        DockPanel.SetDock(form, Dock.Top);
+        root.Children.Add(form);
 
         // TV standard + aspect
         var opts = new StackPanel
@@ -120,9 +135,8 @@ public sealed class MainWindow : Window
         opts.Children.Add(_rbAspAuto);
         opts.Children.Add(_rbAsp43);
         opts.Children.Add(_rbAsp169);
-        Grid.SetRow(opts, row); Grid.SetColumnSpan(opts, 3);
+        DockPanel.SetDock(opts, Dock.Top);
         root.Children.Add(opts);
-        row++;
 
         var buttons = new StackPanel
         {
@@ -133,18 +147,15 @@ public sealed class MainWindow : Window
         _btnBuild.FontWeight = FontWeight.SemiBold;
         buttons.Children.Add(_btnBuild);
         buttons.Children.Add(_btnCancel);
-        Grid.SetRow(buttons, row); Grid.SetColumnSpan(buttons, 3);
+        DockPanel.SetDock(buttons, Dock.Top);
         root.Children.Add(buttons);
-        row++;
 
-        Grid.SetRow(_bar, row); Grid.SetColumnSpan(_bar, 3);
+        DockPanel.SetDock(_bar, Dock.Top);
         root.Children.Add(_bar);
-        row++;
 
         _lblStatus.Margin = new Thickness(0, 6, 0, 6);
-        Grid.SetRow(_lblStatus, row); Grid.SetColumnSpan(_lblStatus, 3);
+        DockPanel.SetDock(_lblStatus, Dock.Top);
         root.Children.Add(_lblStatus);
-        row++;
 
         var logExp = new Expander
         {
@@ -155,8 +166,7 @@ public sealed class MainWindow : Window
             HorizontalAlignment = HorizontalAlignment.Stretch,
         };
         _txtLog.MinHeight = 160;
-        Grid.SetRow(logExp, row + 1); Grid.SetColumnSpan(logExp, 3);
-        root.Children.Add(logExp);
+        root.Children.Add(logExp);   // last child fills the remaining space
 
         // drag & drop
         DragDrop.SetAllowDrop(this, true);
@@ -167,15 +177,7 @@ public sealed class MainWindow : Window
 
     private void AddFileRow(Grid root, int row, string label, TextBox box, Func<Task> browse)
     {
-        var lbl = new TextBlock
-        {
-            Text = label,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(0, 0, 10, 0),
-            MinWidth = 90,
-        };
-        Grid.SetRow(lbl, row); Grid.SetColumn(lbl, 0);
-        root.Children.Add(lbl);
+        root.Children.Add(RowLabel(label, row));
 
         box.Margin = new Thickness(0, 3, 0, 3);
         Grid.SetRow(box, row); Grid.SetColumn(box, 1);
@@ -187,6 +189,42 @@ public sealed class MainWindow : Window
         root.Children.Add(btn);
     }
 
+    private static void AddComboRow(Grid root, int row, string label, ComboBox combo)
+    {
+        root.Children.Add(RowLabel(label, row));
+        combo.Margin = new Thickness(0, 3, 0, 3);
+        Grid.SetRow(combo, row); Grid.SetColumn(combo, 1); Grid.SetColumnSpan(combo, 2);
+        root.Children.Add(combo);
+    }
+
+    // The external-subtitle file box lives in its own nested row so it can be shown/hidden as a
+    // unit when the user picks "Custom file…" (the whole Auto row then collapses).
+    private Grid BuildCustomSubRow()
+    {
+        var g = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), IsVisible = false };
+        g.Children.Add(RowLabel("Subtitle file", 0));
+
+        _txtSub.Margin = new Thickness(0, 3, 0, 3);
+        Grid.SetColumn(_txtSub, 1); g.Children.Add(_txtSub);
+
+        _btnBrowseSub.Click += async (_, _) => await BrowseSub();
+        Grid.SetColumn(_btnBrowseSub, 2); g.Children.Add(_btnBrowseSub);
+        return g;
+    }
+
+    private static TextBlock RowLabel(string label, int row)
+    {
+        var lbl = new TextBlock
+        {
+            Text = label,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 10, 0),
+            MinWidth = 90,
+        };
+        Grid.SetRow(lbl, row); Grid.SetColumn(lbl, 0);
+        return lbl;
+    }
+
     // ------------------------------------------------------------------ events
 
     private void WireEvents()
@@ -194,8 +232,9 @@ public sealed class MainWindow : Window
         _btnBuild.Click += async (_, _) => await OnBuild();
         _btnCancel.Click += (_, _) => _cts?.Cancel();
         _btnInstallFf.Click += async (_, _) => await OnInstallFfmpeg();
-        _txtVideo.TextChanged += (_, _) => { SuggestOutput(); UpdateBuildEnabled(); };
+        _txtVideo.TextChanged += (_, _) => { SuggestOutput(); UpdateBuildEnabled(); _ = ProbeVideoAsync(); };
         _txtOut.TextChanged += (_, _) => UpdateBuildEnabled();
+        _cmbSub.SelectionChanged += (_, _) => UpdateSubRow();
     }
 
     private void OnDrop(object? sender, DragEventArgs e)
@@ -207,7 +246,7 @@ public sealed class MainWindow : Window
             var path = f.TryGetLocalPath();
             if (path == null) continue;
             var ext = Path.GetExtension(path).ToLowerInvariant();
-            if (SubExts.Contains(ext) && string.IsNullOrWhiteSpace(_txtSub.Text)) _txtSub.Text = path;
+            if (SubExts.Contains(ext) && string.IsNullOrWhiteSpace(_txtSub.Text)) { _txtSub.Text = path; SelectCustomSub(); }
             else if (VideoExts.Contains(ext) && string.IsNullOrWhiteSpace(_txtVideo.Text)) _txtVideo.Text = path;
         }
     }
@@ -305,10 +344,28 @@ public sealed class MainWindow : Window
             return;
         }
 
+        var subChoice = _cmbSub.SelectedItem as SubChoice;
+        if (subChoice?.Mode == SubChoice.Kind.Custom && (sub.Length == 0 || !File.Exists(sub)))
+        {
+            await Dialogs.Info(this, "Please choose a subtitle file, or pick a different subtitle option.");
+            return;
+        }
+        if (subChoice?.Mode == SubChoice.Kind.Embedded && !subChoice.TextBased)
+        {
+            await Dialogs.Info(this,
+                "That embedded subtitle track is image-based (e.g. PGS or VobSub) and can't be turned " +
+                "into DVD text subtitles.\n\nPick a text-based track, or supply an .srt/.ass file.");
+            return;
+        }
+
+        var audioChoice = _cmbAudio.SelectedItem as AudioChoice;
+
         var opts = new DvdOptions
         {
             VideoPath = video,
-            SubtitlePath = sub.Length > 0 ? sub : null,
+            SubtitlePath = subChoice?.Mode == SubChoice.Kind.Custom && sub.Length > 0 ? sub : null,
+            EmbeddedSubIndex = subChoice?.Mode == SubChoice.Kind.Embedded ? subChoice.TypeIndex : -1,
+            AudioStreamIndex = audioChoice?.MapIndex ?? -1,
             OutputIso = output,
             Standard = _rbNtsc.IsChecked == true ? TvStandard.Ntsc : TvStandard.Pal,
             Aspect = _rbAsp43.IsChecked == true ? AspectMode.Standard43
@@ -394,6 +451,122 @@ public sealed class MainWindow : Window
         UpdateBuildEnabled();
     }
 
+    // ------------------------------------------------------------------ stream probing
+
+    private async Task ProbeVideoAsync()
+    {
+        _probeCts?.Cancel();
+        var path = _txtVideo.Text?.Trim() ?? "";
+        if (path.Length == 0 || !File.Exists(path) || !_ffmpeg.Found)
+        {
+            ResetStreamCombos();
+            return;
+        }
+
+        var cts = new CancellationTokenSource();
+        _probeCts = cts;
+        _cmbAudio.IsEnabled = false;
+        _cmbSub.IsEnabled = false;
+        try
+        {
+            var info = await MediaProbe.ProbeAsync(_ffmpeg.FFprobe!, path, cts.Token);
+            if (cts != _probeCts) return;   // a newer probe superseded this one
+            PopulateAudio(info);
+            PopulateSub(info);
+        }
+        catch (OperationCanceledException) { /* superseded */ }
+        catch (Exception ex)
+        {
+            if (cts == _probeCts) { AppendLog("Could not analyze the video: " + ex.Message); ResetStreamCombos(); }
+        }
+    }
+
+    private void PopulateAudio(MediaInfo info)
+    {
+        var choices = new List<AudioChoice>();
+        if (info.Audio.Count == 0)
+        {
+            choices.Add(new AudioChoice { MapIndex = -1, Label = "No audio track" });
+            _audioSelectable = false;
+        }
+        else if (info.Audio.Count == 1)
+        {
+            choices.Add(new AudioChoice { MapIndex = -1, Label = "Default — " + info.Audio[0].Describe() });
+            _audioSelectable = false;
+        }
+        else
+        {
+            foreach (var a in info.Audio)
+                choices.Add(new AudioChoice { MapIndex = a.TypeIndex, Label = a.Describe() });
+            _audioSelectable = true;
+        }
+
+        _cmbAudio.ItemsSource = choices;
+        var def = info.Audio.FindIndex(a => a.Default);
+        _cmbAudio.SelectedIndex = _audioSelectable && def >= 0 ? def : 0;
+        _cmbAudio.IsEnabled = _audioSelectable && !_busy;
+    }
+
+    private void PopulateSub(MediaInfo info)
+    {
+        var choices = new List<SubChoice> { new() { Mode = SubChoice.Kind.None, Label = "None" } };
+        foreach (var s in info.Subtitles)
+            choices.Add(new SubChoice
+            {
+                Mode = SubChoice.Kind.Embedded,
+                TypeIndex = s.TypeIndex,
+                TextBased = s.IsTextBased,
+                Label = "Embedded: " + s.Describe(),
+            });
+        choices.Add(new SubChoice { Mode = SubChoice.Kind.Custom, Label = "Custom file…" });
+
+        _cmbSub.ItemsSource = choices;
+        // Keep a custom file the user already chose; otherwise default to the first text track,
+        // or "None" when there are no usable embedded subtitles.
+        if (!string.IsNullOrWhiteSpace(_txtSub.Text))
+            _cmbSub.SelectedIndex = choices.Count - 1;
+        else
+        {
+            var firstText = choices.FindIndex(c => c.Mode == SubChoice.Kind.Embedded && c.TextBased);
+            _cmbSub.SelectedIndex = firstText >= 0 ? firstText : 0;
+        }
+        _cmbSub.IsEnabled = !_busy;
+        UpdateSubRow();
+    }
+
+    // No probe available (no video yet, or FFmpeg missing): fall back to a plain None/Custom picker
+    // so subtitles still work via an external file.
+    private void ResetStreamCombos()
+    {
+        _audioSelectable = false;
+        _cmbAudio.ItemsSource = new List<AudioChoice> { new() { MapIndex = -1, Label = "Default" } };
+        _cmbAudio.SelectedIndex = 0;
+        _cmbAudio.IsEnabled = false;
+
+        var subs = new List<SubChoice>
+        {
+            new() { Mode = SubChoice.Kind.None, Label = "None" },
+            new() { Mode = SubChoice.Kind.Custom, Label = "Custom file…" },
+        };
+        _cmbSub.ItemsSource = subs;
+        _cmbSub.SelectedIndex = !string.IsNullOrWhiteSpace(_txtSub.Text) ? 1 : 0;
+        _cmbSub.IsEnabled = !_busy;
+        UpdateSubRow();
+    }
+
+    private void UpdateSubRow()
+    {
+        var c = _cmbSub.SelectedItem as SubChoice;
+        if (_customSubRow != null) _customSubRow.IsVisible = c?.Mode == SubChoice.Kind.Custom;
+    }
+
+    private void SelectCustomSub()
+    {
+        if (_cmbSub.ItemsSource is not IEnumerable<SubChoice> items) return;
+        var idx = items.ToList().FindIndex(c => c.Mode == SubChoice.Kind.Custom);
+        if (idx >= 0) _cmbSub.SelectedIndex = idx;
+    }
+
     private void UpdateBuildEnabled()
     {
         var ready = !string.IsNullOrWhiteSpace(_txtVideo.Text) && !string.IsNullOrWhiteSpace(_txtOut.Text);
@@ -405,8 +578,11 @@ public sealed class MainWindow : Window
         _busy = busy;
         _btnCancel.IsEnabled = busy;
         _btnInstallFf.IsEnabled = !busy;
-        foreach (var c in new Control[] { _txtVideo, _txtSub, _txtOut, _rbPal, _rbNtsc, _rbAspAuto, _rbAsp43, _rbAsp169 })
+        foreach (var c in new Control[] { _txtVideo, _txtOut, _rbPal, _rbNtsc, _rbAspAuto, _rbAsp43, _rbAsp169 })
             c.IsEnabled = !busy;
+        _customSubRow.IsEnabled = !busy;
+        _cmbSub.IsEnabled = !busy;
+        _cmbAudio.IsEnabled = _audioSelectable && !busy;
         if (!busy) _bar.IsIndeterminate = false;
         UpdateBuildEnabled();
     }
@@ -418,4 +594,23 @@ public sealed class MainWindow : Window
     }
 
     private static void Ui(Action a) => Dispatcher.UIThread.Post(a);
+
+    // ------------------------------------------------------------------ combo item models
+
+    private sealed class AudioChoice
+    {
+        public int MapIndex;   // -1 => ffmpeg default; else 0-based audio index
+        public string Label = "";
+        public override string ToString() => Label;
+    }
+
+    private sealed class SubChoice
+    {
+        public enum Kind { None, Embedded, Custom }
+        public Kind Mode;
+        public int TypeIndex = -1;
+        public bool TextBased = true;
+        public string Label = "";
+        public override string ToString() => Label;
+    }
 }
